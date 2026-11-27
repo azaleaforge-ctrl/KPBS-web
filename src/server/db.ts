@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import type { BackupArchiveMeta, DatabaseStore } from '@/lib/types';
@@ -10,37 +11,105 @@ import {
   createProductionAdminUser,
 } from './seedData';
 
-const DATA_DIR = path.join(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'kpbs-db.json');
-const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+function resolveDataDir(): string {
+  const explicitDir = process.env.KPBS_DATA_DIR?.trim();
+  if (explicitDir) {
+    return path.resolve(explicitDir);
+  }
+  if (
+    process.env.VERCEL ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME ||
+    process.env.NETLIFY
+  ) {
+    return path.join(os.tmpdir(), 'kpbs-kpi-data');
+  }
+  return path.join(process.cwd(), 'data');
+}
+
+function resolvePaths() {
+  const dataDir = resolveDataDir();
+  return {
+    dataDir,
+    dbPath: path.join(dataDir, 'kpbs-db.json'),
+    backupDir: path.join(dataDir, 'backups'),
+  };
+}
+
+export function getDataDir(): string {
+  return resolveDataDir();
+}
+
+const globalStore = globalThis as typeof globalThis & {
+  __kpbsDbCache?: DatabaseStore;
+  __kpbsBackupMemory?: Map<string, Buffer>;
+};
+
+function getMemoryBackups(): Map<string, Buffer> {
+  if (!globalStore.__kpbsBackupMemory) {
+    globalStore.__kpbsBackupMemory = new Map<string, Buffer>();
+  }
+  return globalStore.__kpbsBackupMemory;
+}
 
 let writeChain: Promise<unknown> = Promise.resolve();
 
-function ensureDirs(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(BACKUP_DIR)) {
-    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+function ensureDirs(): boolean {
+  const { dataDir, backupDir } = resolvePaths();
+  try {
+    if (!fs.existsSync(/*turbopackIgnore: true*/ dataDir)) {
+      fs.mkdirSync(/*turbopackIgnore: true*/ dataDir, { recursive: true });
+    }
+    if (!fs.existsSync(/*turbopackIgnore: true*/ backupDir)) {
+      fs.mkdirSync(/*turbopackIgnore: true*/ backupDir, { recursive: true });
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
 function writeDbSync(db: DatabaseStore): void {
-  ensureDirs();
-  const tmpPath = `${DB_PATH}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf8');
-  fs.renameSync(tmpPath, DB_PATH);
+  globalStore.__kpbsDbCache = db;
+  if (!ensureDirs()) {
+    return;
+  }
+  const { dbPath } = resolvePaths();
+  const tmpPath = `${dbPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(/*turbopackIgnore: true*/ tmpPath, JSON.stringify(db, null, 2), 'utf8');
+    fs.renameSync(/*turbopackIgnore: true*/ tmpPath, /*turbopackIgnore: true*/ dbPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(/*turbopackIgnore: true*/ tmpPath)) {
+        fs.unlinkSync(/*turbopackIgnore: true*/ tmpPath);
+      }
+    } catch {
+      // ignore cleanup error
+    }
+    console.warn('[kpbs-db] Disk write failed, using in-memory store fallback:', err);
+  }
 }
 
 export function ensureDbInitialized(): DatabaseStore {
-  ensureDirs();
-  if (!fs.existsSync(DB_PATH)) {
-    const initial = createInitialDemoDb();
-    writeDbSync(initial);
-    return initial;
+  const { dbPath } = resolvePaths();
+  if (ensureDirs() && fs.existsSync(/*turbopackIgnore: true*/ dbPath)) {
+    try {
+      const raw = fs.readFileSync(/*turbopackIgnore: true*/ dbPath, 'utf8');
+      const parsed = JSON.parse(raw) as DatabaseStore;
+      globalStore.__kpbsDbCache = parsed;
+      return parsed;
+    } catch {
+      // Fall back to memory cache or fresh initial seed below
+    }
   }
-  const raw = fs.readFileSync(DB_PATH, 'utf8');
-  return JSON.parse(raw) as DatabaseStore;
+
+  if (globalStore.__kpbsDbCache) {
+    return globalStore.__kpbsDbCache;
+  }
+
+  const initial = createInitialDemoDb();
+  writeDbSync(initial);
+  return initial;
 }
 
 export async function readDb(): Promise<DatabaseStore> {
@@ -67,7 +136,6 @@ export function createBackupArchiveSync(
   db: DatabaseStore,
   prefix = 'backup_manual'
 ): BackupArchiveMeta {
-  ensureDirs();
   const now = new Date();
   const stamp = [
     now.getFullYear(),
@@ -93,7 +161,20 @@ export function createBackupArchiveSync(
     checksum_sha256: sha256,
   };
   const gzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(envelope), 'utf8'));
-  fs.writeFileSync(path.join(BACKUP_DIR, filename), gzBuf);
+
+  getMemoryBackups().set(filename, gzBuf);
+
+  if (ensureDirs()) {
+    const { backupDir } = resolvePaths();
+    try {
+      fs.writeFileSync(
+        /*turbopackIgnore: true*/ path.join(backupDir, filename),
+        gzBuf
+      );
+    } catch (err) {
+      console.warn('[kpbs-db] Backup disk write failed, retained in memory:', err);
+    }
+  }
 
   return {
     filename,
@@ -112,46 +193,86 @@ export async function createBackupArchive(
   return createBackupArchiveSync(db, prefix);
 }
 
-export function listBackupArchives(): BackupArchiveMeta[] {
-  ensureDirs();
-  const files = fs
-    .readdirSync(BACKUP_DIR)
-    .filter((f) => f.endsWith('.json.gz'))
-    .sort()
-    .reverse();
+function parseBackupMetadata(
+  filename: string,
+  gz: Buffer
+): BackupArchiveMeta | null {
+  try {
+    const parsed = JSON.parse(zlib.gunzipSync(gz).toString('utf8')) as {
+      created_at: string;
+      data_mode: 'DEMO' | 'PRODUCTION';
+      checksum_sha256: string;
+      store: DatabaseStore;
+    };
+    return {
+      filename,
+      created_at: parsed.created_at,
+      size_bytes: gz.byteLength,
+      sha256: parsed.checksum_sha256,
+      data_mode: parsed.data_mode,
+      total_karyawan: parsed.store?.karyawan?.length ?? 0,
+    };
+  } catch {
+    return null;
+  }
+}
 
-  const list: BackupArchiveMeta[] = [];
-  for (const filename of files) {
+export function listBackupArchives(): BackupArchiveMeta[] {
+  const byName = new Map<string, BackupArchiveMeta>();
+
+  if (ensureDirs()) {
+    const { backupDir } = resolvePaths();
     try {
-      const filePath = path.join(BACKUP_DIR, filename);
-      const gz = fs.readFileSync(filePath);
-      const parsed = JSON.parse(zlib.gunzipSync(gz).toString('utf8')) as {
-        created_at: string;
-        data_mode: 'DEMO' | 'PRODUCTION';
-        checksum_sha256: string;
-        store: DatabaseStore;
-      };
-      list.push({
-        filename,
-        created_at: parsed.created_at,
-        size_bytes: gz.byteLength,
-        sha256: parsed.checksum_sha256,
-        data_mode: parsed.data_mode,
-        total_karyawan: parsed.store?.karyawan?.length ?? 0,
-      });
+      const files = fs
+        .readdirSync(/*turbopackIgnore: true*/ backupDir)
+        .filter((f) => f.endsWith('.json.gz'));
+
+      for (const filename of files) {
+        try {
+          const gz = fs.readFileSync(
+            /*turbopackIgnore: true*/ path.join(backupDir, filename)
+          );
+          const meta = parseBackupMetadata(filename, gz);
+          if (meta) {
+            byName.set(filename, meta);
+          }
+        } catch {
+          // skip corrupt archive entry
+        }
+      }
     } catch {
-      // skip corrupt archive entry
+      // ignore disk listing error and rely on memory backups
     }
   }
-  return list;
+
+  for (const [filename, gz] of getMemoryBackups().entries()) {
+    if (!byName.has(filename)) {
+      const meta = parseBackupMetadata(filename, gz);
+      if (meta) {
+        byName.set(filename, meta);
+      }
+    }
+  }
+
+  return Array.from(byName.values()).sort((a, b) =>
+    b.filename.localeCompare(a.filename)
+  );
 }
 
 export function getBackupFileBuffer(filename: string): Buffer | null {
-  ensureDirs();
   const safeName = path.basename(filename);
-  const fullPath = path.join(BACKUP_DIR, safeName);
-  if (!fs.existsSync(fullPath)) return null;
-  return fs.readFileSync(fullPath);
+  if (ensureDirs()) {
+    const { backupDir } = resolvePaths();
+    const fullPath = path.join(backupDir, safeName);
+    try {
+      if (fs.existsSync(/*turbopackIgnore: true*/ fullPath)) {
+        return fs.readFileSync(/*turbopackIgnore: true*/ fullPath);
+      }
+    } catch {
+      // fall through to memory cache
+    }
+  }
+  return getMemoryBackups().get(safeName) ?? null;
 }
 
 export async function restoreBackupArchive(
